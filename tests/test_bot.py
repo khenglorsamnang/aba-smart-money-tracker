@@ -96,3 +96,20 @@ async def test_report_rejects_non_allowlisted_user(monkeypatch):
     assert update.message.replies == [
         "You are not authorized to view this tracker."
     ]
+
+
+@pytest.mark.asyncio
+async def test_authorized_user_must_match_chat_and_user_allowlist(monkeypatch):
+    monkeypatch.setattr(settings, "telegram_chat_id", "123")
+    monkeypatch.setattr(settings, "telegram_allowed_user_ids", "456")
+    authorized_update = FakeUpdate()
+
+    assert await bot._authorized(authorized_update) is True
+    assert authorized_update.message.replies == []
+
+    wrong_chat_update = FakeUpdate()
+    wrong_chat_update.effective_chat.id = 789
+    assert await bot._authorized(wrong_chat_update) is False
+    assert wrong_chat_update.message.replies == [
+        "You are not authorized to view this tracker."
+    ]

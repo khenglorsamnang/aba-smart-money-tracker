@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     telegram_allowed_user_ids: str = ""
+    telegram_webhook_secret: str = ""
+    telegram_webhook_url: str = ""
     aba_integration_enabled: bool = False
     aba_api_base_url: str = ""
     aba_api_key: str = ""

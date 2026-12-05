@@ -259,7 +259,10 @@ def test_health_endpoint(api):
     response = client.get("/health")
 
     assert response.status_code == 200
-    assert response.json()["database"] == "ok"
+    assert response.json() == {
+        "status": "ok",
+        "service": "ABA Smart Money Tracker",
+    }
 
 
 def test_health_endpoint_reports_database_failure(api):

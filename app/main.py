@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import logging
 import re
 from contextlib import asynccontextmanager
@@ -6,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from collections import deque
 import json
 from decimal import Decimal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from bson.decimal128 import Decimal128
@@ -13,6 +15,8 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pymongo.errors import DuplicateKeyError, PyMongoError
+from telegram import Update
+from telegram.error import TelegramError
 
 from app.api.integrations import router as integrations_router, test_router
 from app.api.notifications import router as notifications_router
@@ -36,6 +40,7 @@ from app.services.notifications import (
     notify_transaction_once,
 )
 from app.realtime import publish_transaction_event, transaction_event_hub
+from bot import build_telegram_application
 
 
 configure_logging()
@@ -44,23 +49,63 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    worker = None
+    telegram_application = None
+    telegram_initialized = False
+    telegram_started = False
+    app.state.telegram_application = None
     try:
-        await ensure_indexes()
-    except PyMongoError as exc:
-        logger.error(
-            "MongoDB unavailable while creating indexes (%s); writes will be unavailable",
-            type(exc).__name__,
-        )
-    worker = asyncio.create_task(notification_worker_loop())
-    try:
+        try:
+            await ensure_indexes()
+        except PyMongoError as exc:
+            logger.error(
+                "MongoDB unavailable while creating indexes (%s); writes will be unavailable",
+                type(exc).__name__,
+            )
+        worker = asyncio.create_task(notification_worker_loop())
+
+        if settings.telegram_bot_token:
+            webhook_url = settings.telegram_webhook_url.strip()
+            webhook_secret = settings.telegram_webhook_secret
+            parsed_url = urlsplit(webhook_url)
+            if parsed_url.scheme != "https" or not parsed_url.netloc:
+                raise RuntimeError(
+                    "TELEGRAM_WEBHOOK_URL must be an absolute HTTPS URL"
+                )
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", webhook_secret):
+                raise RuntimeError(
+                    "TELEGRAM_WEBHOOK_SECRET must be 1-256 letters, numbers, underscores, or hyphens"
+                )
+
+            telegram_application = build_telegram_application()
+            app.state.telegram_application = telegram_application
+            await telegram_application.initialize()
+            telegram_initialized = True
+            await telegram_application.start()
+            telegram_started = True
+            await telegram_application.bot.set_webhook(
+                url=webhook_url,
+                secret_token=webhook_secret,
+            )
         yield
     finally:
-        worker.cancel()
         try:
-            await worker
-        except asyncio.CancelledError:
-            pass
-        client.close()
+            if telegram_application is not None and telegram_started:
+                await telegram_application.stop()
+        finally:
+            try:
+                if telegram_application is not None and telegram_initialized:
+                    await telegram_application.shutdown()
+            finally:
+                try:
+                    if worker is not None:
+                        worker.cancel()
+                        try:
+                            await worker
+                        except asyncio.CancelledError:
+                            pass
+                finally:
+                    client.close()
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 app.add_middleware(
@@ -107,7 +152,48 @@ async def health():
     except PyMongoError as exc:
         logger.warning("Health check failed because MongoDB is unavailable (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="Database unavailable") from exc
-    return {"status": "ok", "service": settings.app_name, "database": "ok"}
+    return {"status": "ok", "service": "ABA Smart Money Tracker"}
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(request: Request):
+    expected_secret = settings.telegram_webhook_secret
+    provided_secret = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token", ""
+    )
+    if not expected_secret or not hmac.compare_digest(
+        provided_secret.encode("utf-8"),
+        expected_secret.encode("utf-8"),
+    ):
+        raise HTTPException(status_code=403, detail="Invalid webhook secret")
+
+    telegram_application = getattr(
+        request.app.state, "telegram_application", None
+    )
+    if telegram_application is None:
+        raise HTTPException(status_code=503, detail="Telegram webhook unavailable")
+
+    try:
+        payload = json.loads(await request.body())
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Malformed JSON update") from None
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("update_id"), int)
+        or isinstance(payload.get("update_id"), bool)
+        or payload["update_id"] < 0
+    ):
+        raise HTTPException(status_code=400, detail="Invalid Telegram update")
+
+    try:
+        update = Update.de_json(payload, telegram_application.bot)
+    except (AttributeError, KeyError, TelegramError, TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid Telegram update") from None
+    if update is None or update.update_id != payload["update_id"]:
+        raise HTTPException(status_code=400, detail="Invalid Telegram update")
+
+    await telegram_application.update_queue.put(update)
+    return {"status": "accepted"}
 
 
 @app.get(

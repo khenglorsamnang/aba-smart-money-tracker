@@ -256,10 +256,11 @@ def _report_handler(period: str):
     return handler
 
 
-def main() -> None:
-    if not settings.telegram_bot_token:
-        raise RuntimeError("Set TELEGRAM_BOT_TOKEN in .env")
-    app = Application.builder().token(settings.telegram_bot_token).build()
+def build_telegram_application(token: str | None = None) -> Application:
+    bot_token = token or settings.telegram_bot_token
+    if not bot_token:
+        raise RuntimeError("Set TELEGRAM_BOT_TOKEN in the environment")
+    app = Application.builder().token(bot_token).build()
     app.add_handler(CommandHandler("start", start))
     for period in ("today", "week", "month", "year"):
         app.add_handler(CommandHandler(period, _report_handler(period)))
@@ -269,28 +270,41 @@ def main() -> None:
     app.add_handler(CommandHandler("import_help", import_help))
     app.add_handler(CommandHandler("history", history))
     app.add_handler(CommandHandler("help", help_cmd))
-    if app.job_queue is not None:
-        weekly_report_time = time(
-            hour=settings.telegram_weekly_report_hour,
-            tzinfo=ZoneInfo(settings.timezone),
+    if app.job_queue is None:
+        raise RuntimeError(
+            "python-telegram-bot JobQueue support is required for scheduled reports"
         )
-        monthly_report_time = time(
-            hour=settings.telegram_monthly_report_hour,
-            tzinfo=ZoneInfo(settings.timezone),
-        )
+
+    weekly_report_time = time(
+        hour=settings.telegram_weekly_report_hour,
+        tzinfo=ZoneInfo(settings.timezone),
+    )
+    monthly_report_time = time(
+        hour=settings.telegram_monthly_report_hour,
+        tzinfo=ZoneInfo(settings.timezone),
+    )
+    if not app.job_queue.get_jobs_by_name("weekly-financial-report"):
         app.job_queue.run_daily(
             weekly_report_job,
             time=weekly_report_time,
             days=(0,),
             name="weekly-financial-report",
         )
-        app.job_queue.run_daily(
+    if not app.job_queue.get_jobs_by_name("monthly-financial-report"):
+        app.job_queue.run_monthly(
             monthly_report_job,
-            time=monthly_report_time,
-            days=tuple(range(7)),
+            when=monthly_report_time,
+            day=1,
             name="monthly-financial-report",
         )
-    app.run_polling()
+    return app
+
+
+def main() -> None:
+    raise RuntimeError(
+        "Run the combined service with: uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    )
+
 
 if __name__ == "__main__":
     main()

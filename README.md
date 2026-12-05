@@ -10,7 +10,7 @@ Transaction creation is protected by `X-API-Key`. Keep `.env` private. Telegram 
 
 ## Requirements
 
-- Python 3.14
+- Python 3.14 (supported by the current dependency ranges and Render's Python runtime)
 - MongoDB local or Atlas
 - Telegram bot token from BotFather
 - Node.js and npm (for the optional dashboard)
@@ -32,6 +32,8 @@ Edit `.env`:
 - `TRANSACTION_API_KEY`: replace the placeholder with a long random secret.
 - `API_BASE_URL`: local FastAPI URL; use `http://127.0.0.1:8081`.
 - `TELEGRAM_BOT_TOKEN`: token from BotFather.
+- `TELEGRAM_WEBHOOK_URL`: public HTTPS URL ending in `/telegram/webhook`.
+- `TELEGRAM_WEBHOOK_SECRET`: random 1-256 character value using only letters, numbers, `_`, or `-`.
 - `TELEGRAM_CHAT_ID`: your numeric Telegram chat ID (get it from `/start`).
 - `TELEGRAM_ALLOWED_USER_IDS`: optional comma-separated numeric Telegram user IDs.
 - `TELEGRAM_WEEKLY_REPORT_HOUR` and `TELEGRAM_MONTHLY_REPORT_HOUR`: local Cambodia time, 0-23; both default to 08:00.
@@ -42,22 +44,15 @@ Do not paste tokens, credentials, or `.env` contents into logs, source control, 
 
 ## Start the project
 
-Start MongoDB first. In Terminal 1, start FastAPI:
+Start MongoDB first. Run the combined FastAPI and Telegram webhook service:
 
 ```powershell
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8081 --reload
 ```
 
-In Terminal 2, from the project directory:
+The API is at `http://127.0.0.1:8081`; interactive API documentation is at `http://127.0.0.1:8081/docs`. Telegram webhook delivery requires a public HTTPS endpoint; the local service does not fall back to polling. On startup, the service initializes the Telegram application and configures the webhook through Telegram's `setWebhook` API.
 
-```powershell
-.\.venv\Scripts\Activate.ps1
-python bot.py
-```
-
-The API is at `http://127.0.0.1:8081`; interactive API documentation is at `http://127.0.0.1:8081/docs`.
-
-In Telegram, send `/start`, put the displayed chat ID in `.env`, then restart the bot. If `TELEGRAM_ALLOWED_USER_IDS` is configured, include your own numeric user ID too.
+In Telegram, send `/start`, put the displayed chat ID in `.env`, then restart the service. If `TELEGRAM_ALLOWED_USER_IDS` is configured, include your own numeric user ID too.
 
 ## Telegram commands
 
@@ -80,7 +75,60 @@ ABA description parsing extracts a counterparty, a `REF#` reference, a short kno
 
 The queue has a unique `(transaction_id, notification_type)` index, delivery status, attempt count, timestamps, and a credential-safe error type. It retries Telegram failures with exponential backoff up to `NOTIFICATION_MAX_ATTEMPTS`, then marks the job `dead_letter`. When Telegram credentials are absent, jobs remain pending rather than being discarded. Delivery is at-least-once: a process crash after Telegram accepts a message but before success is recorded can result in a duplicate message.
 
-Configure `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and optionally `TELEGRAM_ALLOWED_USER_IDS` in `.env`, then start the backend. The user IDs restrict interactive bot commands; transaction alerts are sent only to the configured chat. A verified statement import will enqueue alerts automatically. Do not mark invented or unverified transactions reviewed just to test Telegram. For a real Telegram connectivity check, the API-key-protected `POST /api/v1/notifications/test` sends a generic system test message (not a financial transaction); inspect delivery status with `GET /api/v1/notifications/status`. Automated tests mock Telegram and never send messages to a real chat.
+Configure `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_URL`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_CHAT_ID`, and optionally `TELEGRAM_ALLOWED_USER_IDS`, then start the backend. The webhook secret is checked before updates enter the Telegram application queue. The user IDs restrict interactive bot commands; transaction alerts are sent only to the configured chat. A verified statement import will enqueue alerts automatically. Do not mark invented or unverified transactions reviewed just to test Telegram. For a real Telegram connectivity check, the API-key-protected `POST /api/v1/notifications/test` sends a generic system test message (not a financial transaction); inspect delivery status with `GET /api/v1/notifications/status`. Automated tests mock Telegram and never send messages to a real chat.
+
+## Deploy one web service to Render
+
+Create one **Web Service** from this repository and select the **Free** instance type. Do not create a Background Worker. Configure:
+
+- Build command: `pip install -r requirements.txt`
+- Start command: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+- Health check path: `/health`
+
+Set these environment variables in Render (use the actual `onrender.com` URL assigned to the service):
+
+| Variable | Value |
+| --- | --- |
+| `MONGODB_URI` | MongoDB Atlas connection URI for the tracker database |
+| `MONGODB_DATABASE` | `aba_money_tracker` (or your chosen database name) |
+| `TRANSACTION_API_KEY` | A long random secret for the existing API |
+| `API_BASE_URL` | The service URL, for example `https://your-service.onrender.com` |
+| `TELEGRAM_BOT_TOKEN` | Token from BotFather |
+| `TELEGRAM_WEBHOOK_URL` | `https://your-service.onrender.com/telegram/webhook` |
+| `TELEGRAM_WEBHOOK_SECRET` | Random 1-256 character string containing only letters, numbers, `_`, or `-` |
+| `TELEGRAM_CHAT_ID` | Numeric private chat or group ID authorized for scheduled reports |
+| `TELEGRAM_ALLOWED_USER_IDS` | Optional comma-separated numeric user IDs |
+| `TIMEZONE` | `Asia/Phnom_Penh` |
+
+Render supplies `PORT`; do not hardcode a port in the Render start command. The app registers the configured webhook at startup. `setWebhook` replaces the bot's current webhook rather than creating multiple registrations. The service validates Telegram's `X-Telegram-Bot-Api-Secret-Token` header and queues valid updates for the registered command handlers. `GET /health` checks MongoDB and returns only the service status and name.
+
+After deployment, open the bot in Telegram and send `/start`. The bot replies with the chat ID; configure that value and redeploy. Send `/help`, then test `/today`, `/week`, `/month`, `/year`, `/balance`, `/history`, `/categories`, `/top_expenses`, and `/import_help`. Verify the service reports healthy at `https://your-service.onrender.com/health`. Never share or log the bot token, webhook secret, database URI, or API key.
+
+Render's Free Web Service can sleep after inactivity. Telegram may need to wait for the service to wake before webhook updates are processed, and scheduled reports can be delayed or missed while the service is asleep. The free instance does not provide guaranteed 24/7 availability; no paid worker or polling fallback is used. Atlas and Vercel free-tier availability, quotas, and terms can change, so confirm current plans and usage limits before relying on a $0/month deployment.
+
+### Local verification commands
+
+Run unit tests without a live Telegram token or MongoDB connection:
+
+```powershell
+python -m pytest -q
+```
+
+For local HTTP checks, run the app in one PowerShell terminal:
+
+```powershell
+$env:PORT = "8081"
+python -m uvicorn app.main:app --host 127.0.0.1 --port $env:PORT
+```
+
+In a second PowerShell terminal, check health:
+
+```powershell
+Invoke-RestMethod -Uri "http://127.0.0.1:8081/health"
+```
+
+Telegram requires a publicly reachable HTTPS webhook URL; local HTTP is not registered as a webhook. Use the deployed Render HTTPS URL to verify live command delivery.
+For local API-only runs, leave `TELEGRAM_BOT_TOKEN` unset. If a token is configured, startup also requires a valid public HTTPS `TELEGRAM_WEBHOOK_URL` and `TELEGRAM_WEBHOOK_SECRET`.
 
 PowerShell connectivity check (use the value configured as `TRANSACTION_API_KEY` without printing it):
 
@@ -91,7 +139,7 @@ Start-Sleep -Seconds 3
 Invoke-RestMethod -Uri "http://127.0.0.1:8081/api/v1/notifications/status" -Headers $headers
 ```
 
-The test alert is queued and delivered by the backend worker. The Telegram bot process is needed for interactive commands; backend transaction notifications use the configured Bot API token directly.
+The test alert is queued and delivered by the backend worker. The combined FastAPI service handles interactive commands through Telegram webhooks; no separate bot process is needed. Backend transaction notifications use the configured Bot API token directly.
 
 ## Normalized event ingestion and live updates
 
