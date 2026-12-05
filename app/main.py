@@ -219,7 +219,7 @@ async def create_transaction(payload: TransactionIn):
     doc["verification_status"] = "unverified"
     try:
         category_rules = await db.transaction_categories.find(
-            {"user_id": "local"}, {"_id": 0, "name": 1, "keywords": 1}
+            {"user_id": "local"}, {"_id": 0, "name": 1, "keywords": 1, "direction": 1}
         ).to_list(length=200)
     except PyMongoError as exc:
         logger.error("MongoDB failed while loading transaction categories (%s)", type(exc).__name__)
