@@ -1,4 +1,7 @@
+# Local credentials and overrides. Keep .env.example tracked.
 .env
+.env.local
+.env.*.local
 .venv/
 __pycache__/
 .pytest_cache/

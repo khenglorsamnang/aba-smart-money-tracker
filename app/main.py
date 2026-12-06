@@ -7,20 +7,23 @@ from datetime import date, datetime, timedelta, timezone
 from collections import deque
 import json
 from decimal import Decimal
-from urllib.parse import urlsplit
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from bson.decimal128 import Decimal128
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from telegram import Update
-from telegram.error import TelegramError
+from telegram.error import Conflict, TelegramError
 
 from app.api.integrations import router as integrations_router, test_router
 from app.api.notifications import router as notifications_router
 from app.api.statements import router as statements_router
+from app.api.store import router as store_router
+from app.api.admin import router as admin_router
 from app.config import settings
 from app.database import client, db, ensure_indexes
 from app.logging_config import configure_logging
@@ -40,11 +43,74 @@ from app.services.notifications import (
     notify_transaction_once,
 )
 from app.realtime import publish_transaction_event, transaction_event_hub
-from bot import build_telegram_application
+from bot import build_telegram_application, telegram_polling_error
 
 
 configure_logging()
 logger = logging.getLogger(__name__)
+
+TELEGRAM_POLLING_LOCK_SECONDS = 90
+TELEGRAM_POLLING_RENEW_SECONDS = 30
+
+
+async def _claim_telegram_polling_lock(owner_id: str) -> bool:
+    now = datetime.now(timezone.utc)
+    try:
+        lock = await db.telegram_bot_locks.find_one_and_update(
+            {
+                "_id": "polling",
+                "$or": [
+                    {"expires_at": {"$lte": now}},
+                    {"owner_id": owner_id},
+                ],
+            },
+            {
+                "$set": {
+                    "owner_id": owner_id,
+                    "expires_at": now + timedelta(seconds=TELEGRAM_POLLING_LOCK_SECONDS),
+                }
+            },
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+    except DuplicateKeyError:
+        return False
+    return bool(lock and lock.get("owner_id") == owner_id)
+
+
+async def _release_telegram_polling_lock(owner_id: str) -> None:
+    await db.telegram_bot_locks.delete_one({"_id": "polling", "owner_id": owner_id})
+
+
+async def _renew_telegram_polling_lock(owner_id: str, updater) -> None:
+    while True:
+        await asyncio.sleep(TELEGRAM_POLLING_RENEW_SECONDS)
+        now = datetime.now(timezone.utc)
+        try:
+            result = await db.telegram_bot_locks.update_one(
+                {
+                    "_id": "polling",
+                    "owner_id": owner_id,
+                    "expires_at": {"$gt": now},
+                },
+                {
+                    "$set": {
+                        "expires_at": now
+                        + timedelta(seconds=TELEGRAM_POLLING_LOCK_SECONDS)
+                    }
+                },
+            )
+        except PyMongoError as exc:
+            logger.error(
+                "Telegram polling lock renewal failed (%s); stopping polling",
+                type(exc).__name__,
+            )
+            await updater.stop()
+            return
+        if result.matched_count != 1:
+            logger.error("Telegram polling lock was lost; stopping polling")
+            await updater.stop()
+            return
 
 
 @asynccontextmanager
@@ -53,8 +119,13 @@ async def lifespan(app: FastAPI):
     telegram_application = None
     telegram_initialized = False
     telegram_started = False
+    telegram_polling_started = False
+    telegram_polling_owner = None
+    telegram_polling_lock_task = None
     app.state.telegram_application = None
+    app.state.telegram_mode = None
     try:
+        settings.validate_runtime()
         try:
             await ensure_indexes()
         except PyMongoError as exc:
@@ -65,47 +136,90 @@ async def lifespan(app: FastAPI):
         worker = asyncio.create_task(notification_worker_loop())
 
         if settings.telegram_bot_token:
-            webhook_url = settings.telegram_webhook_url.strip()
-            webhook_secret = settings.telegram_webhook_secret
-            parsed_url = urlsplit(webhook_url)
-            if parsed_url.scheme != "https" or not parsed_url.netloc:
+            try:
+                telegram_application = build_telegram_application()
+                app.state.telegram_application = telegram_application
+                updater = None
+                if not settings.use_telegram_webhook:
+                    updater = telegram_application.updater
+                    if updater is None:
+                        raise RuntimeError("Telegram polling requires an Application updater")
+                    telegram_polling_owner = uuid4().hex
+                    if not await _claim_telegram_polling_lock(telegram_polling_owner):
+                        raise RuntimeError(
+                            "Another application instance already owns Telegram polling; "
+                            "stop it or wait for its polling lease to expire"
+                        )
+                await telegram_application.initialize()
+                telegram_initialized = True
+                await telegram_application.start()
+                telegram_started = True
+                if settings.use_telegram_webhook:
+                    app.state.telegram_mode = "webhook"
+                    await telegram_application.bot.set_webhook(
+                        url=settings.telegram_webhook_url.strip(),
+                        secret_token=settings.telegram_webhook_secret,
+                    )
+                else:
+                    app.state.telegram_mode = "polling"
+                    await telegram_application.bot.delete_webhook(
+                        drop_pending_updates=settings.telegram_drop_pending_updates,
+                    )
+                    await updater.start_polling(
+                        poll_interval=settings.telegram_poll_interval_seconds,
+                        drop_pending_updates=settings.telegram_drop_pending_updates,
+                        error_callback=telegram_polling_error,
+                    )
+                    telegram_polling_started = True
+                    telegram_polling_lock_task = asyncio.create_task(
+                        _renew_telegram_polling_lock(telegram_polling_owner, updater)
+                    )
+            except TelegramError as exc:
+                if isinstance(exc, Conflict):
+                    logger.error(
+                        "Telegram polling conflict; ensure only one polling process is running"
+                    )
+                    raise RuntimeError(
+                        "Telegram polling conflict; stop other processes using this bot token"
+                    ) from None
+                logger.error("Telegram startup failed (%s)", type(exc).__name__)
                 raise RuntimeError(
-                    "TELEGRAM_WEBHOOK_URL must be an absolute HTTPS URL"
-                )
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", webhook_secret):
-                raise RuntimeError(
-                    "TELEGRAM_WEBHOOK_SECRET must be 1-256 letters, numbers, underscores, or hyphens"
-                )
-
-            telegram_application = build_telegram_application()
-            app.state.telegram_application = telegram_application
-            await telegram_application.initialize()
-            telegram_initialized = True
-            await telegram_application.start()
-            telegram_started = True
-            await telegram_application.bot.set_webhook(
-                url=webhook_url,
-                secret_token=webhook_secret,
-            )
+                    "Telegram startup failed; check bot configuration and connectivity"
+                ) from None
         yield
     finally:
         try:
-            if telegram_application is not None and telegram_started:
-                await telegram_application.stop()
+            if telegram_polling_lock_task is not None:
+                telegram_polling_lock_task.cancel()
+                try:
+                    await telegram_polling_lock_task
+                except asyncio.CancelledError:
+                    pass
+            if telegram_application is not None and telegram_polling_started:
+                await telegram_application.updater.stop()
         finally:
             try:
-                if telegram_application is not None and telegram_initialized:
-                    await telegram_application.shutdown()
+                if telegram_polling_owner is not None:
+                    await _release_telegram_polling_lock(telegram_polling_owner)
             finally:
                 try:
-                    if worker is not None:
-                        worker.cancel()
-                        try:
-                            await worker
-                        except asyncio.CancelledError:
-                            pass
+                    if telegram_application is not None and telegram_started:
+                        await telegram_application.stop()
                 finally:
-                    client.close()
+                    try:
+                        if telegram_application is not None and telegram_initialized:
+                            await telegram_application.shutdown()
+                    finally:
+                        try:
+                            if worker is not None:
+                                worker.cancel()
+                                try:
+                                    await worker
+                                except asyncio.CancelledError:
+                                    pass
+                        finally:
+                            client.close()
+
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
 app.add_middleware(
@@ -117,12 +231,14 @@ app.add_middleware(
     ],
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
-    allow_headers=["Content-Type", "X-API-Key"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key", "Idempotency-Key"],
 )
 app.include_router(statements_router)
 app.include_router(integrations_router)
 app.include_router(test_router)
 app.include_router(notifications_router)
+app.include_router(store_router)
+app.include_router(admin_router)
 
 
 def _amount_from_bson(value):
@@ -157,6 +273,8 @@ async def health():
 
 @app.post("/telegram/webhook")
 async def telegram_webhook(request: Request):
+    if not settings.use_telegram_webhook:
+        raise HTTPException(status_code=404, detail="Telegram webhook mode is disabled")
     expected_secret = settings.telegram_webhook_secret
     provided_secret = request.headers.get(
         "X-Telegram-Bot-Api-Secret-Token", ""
@@ -191,6 +309,17 @@ async def telegram_webhook(request: Request):
         raise HTTPException(status_code=400, detail="Invalid Telegram update") from None
     if update is None or update.update_id != payload["update_id"]:
         raise HTTPException(status_code=400, detail="Invalid Telegram update")
+
+    try:
+        await db.telegram_updates.insert_one({
+            "update_id": update.update_id,
+            "received_at": datetime.now(timezone.utc),
+        })
+    except DuplicateKeyError:
+        return {"status": "duplicate"}
+    except PyMongoError as exc:
+        logger.error("Telegram update deduplication storage unavailable (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Telegram update queue unavailable") from exc
 
     await telegram_application.update_queue.put(update)
     return {"status": "accepted"}

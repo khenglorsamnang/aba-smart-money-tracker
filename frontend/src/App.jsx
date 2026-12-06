@@ -1,754 +1,99 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Cell,
-  Line,
-  LineChart,
-  Pie,
-  PieChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
-import { createConfirmationPayload, formatApiError } from "./statementApi.js";
-import { consumeSseChunk, rememberEvent } from "./liveEvents.js";
+import { useEffect, useMemo, useState } from "react";
+import { Link, Navigate, Route, Routes, useNavigate, useParams } from "react-router-dom";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ArrowLeft, ChevronRight, Heart, Home, Search, ShoppingBag, ShoppingCart, User, X } from "lucide-react";
+import WebApp from "@twa-dev/sdk";
+import { api } from "./api.js";
+import { getLocalizedProductField } from "./productDisplay.js";
+import AdminDashboard from "./AdminDashboard.jsx";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8081";
-const COLORS = ["#2563eb", "#10b981", "#f59e0b", "#8b5cf6", "#f43f5e"];
-const SPENDING_CATEGORY_OPTIONS = [
-  "Food",
-  "Shopping",
-  "Transportation",
-  "Bills",
-  "Healthcare",
-  "Education",
-  "Transfer",
-  "Other Expenses",
-];
-const TEXT = {
-  en: {
-    title: "Money overview",
-    subtitle: "Your finances, clearly separated by currency.",
-    connect: "Connect securely",
-    apiKey: "Transaction API key",
-    period: "Reporting period",
-    balance: "Verified balance",
-    income: "Income",
-    expenses: "Expenses",
-    cashflow: "Net cash flow",
-    transactions: "Transactions",
-    incomeTransactions: "Income transactions",
-    expenseTransactions: "Expense transactions",
-    incomeExpenses: "Income vs expenses",
-    categories: "Spending categories",
-    recent: "Recent transactions",
-    import: "Import statement",
-    upload: "Upload PDF for review",
-    confirm: "Confirm reviewed transactions",
-    review: "Review extracted rows before confirming. Nothing is imported automatically.",
-    search: "Search description",
-    noBalance: "Not verified",
-    allTime: "All time",
-    noTransactions: "No transactions found.",
-    english: "English",
-    khmer: "ភាសាខ្មែរ",
-    failed: "Request failed",
-  },
-  km: {
-    title: "សង្ខេបហិរញ្ញវត្ថុ",
-    subtitle: "បង្ហាញប្រាក់ចំណូល និងចំណាយតាមរូបិយប័ណ្ណដាច់ដោយឡែក។",
-    connect: "ភ្ជាប់ដោយសុវត្ថិភាព",
-    apiKey: "API key សម្រាប់ប្រតិបត្តិការ",
-    period: "រយៈពេលរបាយការណ៍",
-    balance: "សមតុល្យដែលបានផ្ទៀងផ្ទាត់",
-    income: "ចំណូល",
-    expenses: "ចំណាយ",
-    cashflow: "លំហូរសាច់ប្រាក់សុទ្ធ",
-    transactions: "ប្រតិបត្តិការ",
-    incomeTransactions: "ប្រតិបត្តិការចំណូល",
-    expenseTransactions: "ប្រតិបត្តិការចំណាយ",
-    incomeExpenses: "ចំណូល និងចំណាយ",
-    categories: "ប្រភេទចំណាយ",
-    recent: "ប្រតិបត្តិការថ្មីៗ",
-    import: "នាំចូលរបាយការណ៍",
-    upload: "ផ្ទុក PDF ដើម្បីពិនិត្យ",
-    confirm: "បញ្ជាក់ប្រតិបត្តិការដែលបានពិនិត្យ",
-    review: "សូមពិនិត្យជួរទិន្នន័យមុនបញ្ជាក់។ មិនមានការនាំចូលស្វ័យប្រវត្តិទេ។",
-    search: "ស្វែងរកការពិពណ៌នា",
-    noBalance: "មិនទាន់បានផ្ទៀងផ្ទាត់",
-    allTime: "គ្រប់ពេល",
-    noTransactions: "រកមិនឃើញប្រតិបត្តិការ។",
-    english: "English",
-    khmer: "ភាសាខ្មែរ",
-    failed: "សំណើបរាជ័យ",
-  },
+const copy = {
+  en: { home:"Home", shop:"Shop", wishlist:"Wishlist", cart:"Cart", profile:"Profile", arrivals:"New arrivals", checkout:"Checkout", addToCart:"Add to cart", emptyCart:"Your cart is empty", orders:"My orders", search:"Search fashion", emptyWishlist:"Your wishlist is empty", browse:"Browse products", saved:"Saved to your wishlist", saveWishlist:"Save to wishlist", adminOnly:"Store administration is available to approved admins inside the Telegram Mini App.", openTelegram:"Open this store from Telegram to use your cart and wishlist." },
+  km: { home:"ទំព័រដើម", shop:"ហាង", wishlist:"ចំណូលចិត្ត", cart:"កន្ត្រក", profile:"ប្រវត្តិ", arrivals:"ទំនិញថ្មី", checkout:"បង់ប្រាក់", addToCart:"បន្ថែមទៅកន្ត្រក", emptyCart:"កន្ត្រករបស់អ្នកទទេ", orders:"ការកម្មង់", search:"ស្វែងរកសម្លៀកបំពាក់", emptyWishlist:"មិនទាន់មានទំនិញក្នុងបញ្ជីចំណូលចិត្តទេ", browse:"មើលទំនិញ", saved:"បានរក្សាទុកក្នុងបញ្ជីចំណូលចិត្ត", saveWishlist:"រក្សាទុកក្នុងចំណូលចិត្ត", adminOnly:"ការគ្រប់គ្រងហាងប្រើបានសម្រាប់ Admin ដែលបានអនុញ្ញាតក្នុង Telegram Mini App ប៉ុណ្ណោះ។", openTelegram:"បើកហាងនេះតាម Telegram ដើម្បីប្រើកន្ត្រក និងបញ្ជីចំណូលចិត្ត។" },
 };
 
-const money = (value, currency) => {
-  const match = String(value ?? "0").match(/^(-?)(\d+)(?:\.(\d+))?$/);
-  if (!match) return `${value} ${currency}`;
-  const [, sign, whole, fraction = ""] = match;
-  const exactWhole = BigInt(whole).toLocaleString();
-  return `${sign}${exactWhole}.${fraction.padEnd(2, "0").slice(0, 2)} ${currency}`;
-};
-
+function money(value, currency = "USD") {
+  return new Intl.NumberFormat("en-US", { style:"currency", currency }).format(value || 0);
+}
+function HeaderBar({ title, back=false }) {
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (!back) return;
+    WebApp.BackButton.show();
+    WebApp.BackButton.onClick(() => navigate(-1));
+    return () => WebApp.BackButton.hide();
+  }, [back, navigate]);
+  return <header className="topbar">{back && <button className="icon-button" onClick={() => navigate(-1)} aria-label="Back"><ArrowLeft size={20}/></button>}<h1>{title}</h1></header>;
+}
+function BottomNav({ t }) {
+  const items = [["/",Home,t.home],["/shop",Search,t.shop],["/wishlist",Heart,t.wishlist],["/cart",ShoppingCart,t.cart],["/profile",User,t.profile]];
+  return <nav className="bottom-nav">{items.map(([path,Icon,label]) => <Link key={path} to={path}><Icon size={20}/><span>{label}</span></Link>)}</nav>;
+}
+function ProductCard({ product, language }) {
+  const name = getLocalizedProductField(product, "name", language);
+  return <Link className="product-card" to={`/product/${product._id}`}><div className="product-image">{product.images?.[0] ? <img src={product.images[0]} alt={name}/> : <ShoppingBag/>}</div><h3>{name || "Untitled product"}</h3><p>{money(product.sale_price || product.base_price, product.currency)}</p></Link>;
+}
+function HomePage({ t, language }) {
+  const { data, isLoading, error } = useQuery({ queryKey:["products","featured"], queryFn:()=>api("/api/v1/products?sort=featured&limit=12") });
+  const products = data?.items || [];
+  return <main><HeaderBar title="Fashion Store"/><section className="hero"><span>NEW SEASON</span><h2>{language === "km" ? "រចនាប័ទ្មទំនើប" : "Modern luxury"}</h2><Link className="gold-button" to="/shop">{t.shop}<ChevronRight size={17}/></Link></section><section><div className="section-title"><h2>{t.arrivals}</h2><Link to="/shop">View all</Link></div>{isLoading && <div className="state-card">Loading products…</div>}{error && <div className="state-card error" role="alert">{error.message}</div>}{!isLoading && !error && products.length === 0 && <div className="store-empty"><ShoppingBag size={24}/><strong>No products available yet</strong><span>Check back soon for new arrivals.</span></div>}<div className="product-grid">{products.map(product => <ProductCard key={product._id} product={product} language={language}/>)}</div></section></main>;
+}
+function ShopPage({ t, language }) {
+  const [search,setSearch]=useState("");
+  const {data,isLoading,error}=useQuery({queryKey:["products",search],queryFn:()=>api(`/api/v1/products?limit=40${search ? `&search=${encodeURIComponent(search)}` : ""}`)});
+  const products = data?.items || [];
+  return <main><HeaderBar title={t.shop}/><div className="search-box"><Search size={18}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder={t.search}/></div>{isLoading && <div className="state-card">Loading products…</div>}{error && <div className="state-card error" role="alert">{error.message}</div>}{!isLoading && !error && products.length === 0 && <div className="store-empty"><ShoppingBag size={24}/><strong>{search ? "No matching products" : "No products available yet"}</strong>{search ? <button className="text-button" onClick={()=>setSearch("")}>Clear search</button> : <span>New styles will appear here when available.</span>}</div>}<div className="product-grid">{products.map(product=><ProductCard key={product._id} product={product} language={language}/>)}</div></main>;
+}
+function ProductPage({language,token,t}) {
+  const {id}=useParams(); const navigate=useNavigate(); const queryClient=useQueryClient();
+  const [variantId,setVariantId]=useState(""); const [quantity,setQuantity]=useState(1);
+  const {data:product,isLoading,error}=useQuery({queryKey:["product",id],queryFn:()=>api(`/api/v1/products/${id}`)});
+  const addCart=useMutation({mutationFn:()=>api("/api/v1/cart/items",{method:"PUT",body:JSON.stringify({product_id:id,variant_id:variantId,quantity})},token),onSuccess:()=>{queryClient.invalidateQueries({queryKey:["cart"]});navigate("/cart");}});
+  const saveWishlist=useMutation({mutationFn:()=>api("/api/v1/wishlist",{method:"POST",body:JSON.stringify({product_id:id})},token),onSuccess:()=>queryClient.invalidateQueries({queryKey:["wishlist"]})});
+  if(isLoading)return <main><HeaderBar title="" back/><div className="state-card">Loading...</div></main>;
+  if(error)return <main><HeaderBar title="" back/><div className="state-card error">{error.message}</div></main>;
+  const name = getLocalizedProductField(product, "name", language) || "Untitled product";
+  const description = getLocalizedProductField(product, "description", language);
+  return <main><HeaderBar title={name} back/><div className="detail-image">{product.images?.[0]?<img src={product.images[0]} alt={name}/>:<ShoppingBag/>}</div><section className="detail"><h2>{name}</h2><p className="price">{money(product.sale_price||product.base_price,product.currency)}</p>{description&&<p className="description">{description}</p>}<label>Size / Color</label><div className="variant-list">{product.variants?.map(v=><button key={v._id} className={variantId===v._id?"selected":""} onClick={()=>setVariantId(v._id)}>{v.size} · {v.color}</button>)}</div>{product.variants?.length===0&&<div className="store-empty">No variants are currently available.</div>}<div className="quantity"><button onClick={()=>setQuantity(v=>Math.max(1,v-1))} aria-label="Decrease quantity">−</button><span>{quantity}</span><button onClick={()=>setQuantity(v=>v+1)} aria-label="Increase quantity">+</button></div>{addCart.error&&<div className="state-card error" role="alert">{addCart.error.message}</div>}{saveWishlist.error&&<div className="state-card error" role="alert">{saveWishlist.error.message}</div>}{saveWishlist.isSuccess&&<div className="state-card success" role="status">{t.saved}</div>}<button className="gold-button full" disabled={!variantId||!token||addCart.isPending} onClick={()=>addCart.mutate()}>{addCart.isPending?"Adding…":t.addToCart}</button><button className="wishlist-button" disabled={!token||saveWishlist.isPending} onClick={()=>saveWishlist.mutate()}><Heart size={17}/>{saveWishlist.isPending?"Saving…":t.saveWishlist}</button>{!token&&<small className="hint">{t.openTelegram}</small>}</section></main>;
+}
+function CartPage({t,token}) {
+  const navigate=useNavigate(); const queryClient=useQueryClient();
+  const {data,isLoading,error}=useQuery({queryKey:["cart"],enabled:Boolean(token),queryFn:()=>api("/api/v1/cart",{},token)});
+  const remove=useMutation({mutationFn:variantId=>api(`/api/v1/cart/items/${variantId}`,{method:"DELETE"},token),onSuccess:()=>queryClient.invalidateQueries({queryKey:["cart"]})});
+  if(!token)return <main><HeaderBar title={t.cart}/><div className="store-empty"><ShoppingCart size={24}/><strong>{t.openTelegram}</strong></div></main>;
+  return <main><HeaderBar title={t.cart}/>{isLoading&&<div className="state-card">Loading cart…</div>}{error&&<div className="state-card error" role="alert">{error.message}</div>}{!isLoading&&!error&&!data?.items?.length&&<div className="store-empty"><ShoppingCart size={24}/><strong>{t.emptyCart}</strong><Link className="gold-button" to="/shop">{t.browse}</Link></div>}<div className="cart-list">{data?.items?.map(item=><article className="cart-row" key={item.variant_id}><div><strong>Item {String(item.variant_id).slice(-8)}</strong><span>Quantity {item.quantity}</span></div><button className="text-button" disabled={remove.isPending} onClick={()=>remove.mutate(item.variant_id)}>Remove</button></article>)}</div>{data?.items?.length>0&&<button className="gold-button full" onClick={()=>navigate("/checkout")}>{t.checkout}</button>}{remove.error&&<div className="state-card error" role="alert">{remove.error.message}</div>}</main>;
+}
+function CheckoutPage({token,t}) {
+  const [form,setForm]=useState({name:"",phone:"",address:"",province:"",district:"",instructions:"",payment_method:"COD"}); const [coupon,setCoupon]=useState("");
+  const navigate=useNavigate();
+  const checkout=useMutation({mutationFn:()=>api("/api/v1/checkout",{method:"POST",headers:{"Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({shipping_address:{name:form.name,phone:form.phone,address:form.address,province:form.province,district:form.district,instructions:form.instructions},payment_method:form.payment_method,coupon_code:coupon||null})},token),onSuccess:()=>navigate("/orders")});
+  if(!token)return <main><HeaderBar title={t.checkout} back/><div className="state-card">Open this Mini App from Telegram.</div></main>;
+  return <main><HeaderBar title={t.checkout} back/><form className="form-card" onSubmit={e=>{e.preventDefault();checkout.mutate();}}>{["name","phone","address","province","district","instructions"].map(field=><label key={field}>{field==="address"?"Delivery address":field[0].toUpperCase()+field.slice(1)}<input required={field!=="instructions"} value={form[field]} onChange={e=>setForm({...form,[field]:e.target.value})}/></label>)}<label>Coupon<input value={coupon} onChange={e=>setCoupon(e.target.value)}/></label><label>Payment method<select value={form.payment_method} onChange={e=>setForm({...form,payment_method:e.target.value})}><option value="COD">Cash on Delivery</option><option value="ABA_KHQR">ABA KHQR</option><option value="ABA_PAYWAY">ABA PayWay</option></select></label>{checkout.error&&<div className="state-card error">{checkout.error.message}</div>}<button className="gold-button full" type="submit" disabled={checkout.isPending}>{checkout.isPending?"Confirming...":"Confirm order"}</button></form></main>;
+}
+function OrdersPage({t,token}) {
+  const {data,isLoading,error}=useQuery({queryKey:["orders"],enabled:Boolean(token),queryFn:()=>api("/api/v1/orders",{},token)});
+  return <main><HeaderBar title={t.orders}/>{!token?<div className="store-empty"><ShoppingBag size={24}/><strong>{t.openTelegram}</strong></div>:isLoading?<div className="state-card">Loading orders…</div>:error?<div className="state-card error" role="alert">{error.message}</div>:!data?.length?<div className="store-empty"><ShoppingBag size={24}/><strong>No orders yet</strong><Link className="gold-button" to="/shop">{t.browse}</Link></div>:<div className="cart-list">{data.map(order=><article className="cart-row" key={order.id}><div><strong>{order.order_number}</strong><span>{order.order_status} · {order.payment_status}</span></div><strong>{money(order.total,order.currency)}</strong></article>)}</div>}</main>;
+}
+function WishlistPage({t,token,language}) {
+  const {data,isLoading,error}=useQuery({queryKey:["wishlist"],enabled:Boolean(token),queryFn:()=>api("/api/v1/wishlist",{},token)});
+  const queryClient=useQueryClient();
+  const remove=useMutation({mutationFn:(productId)=>api(`/api/v1/wishlist/${productId}`,{method:"DELETE"},token),onSuccess:()=>queryClient.invalidateQueries({queryKey:["wishlist"]})});
+  return <main><HeaderBar title={t.wishlist}/>{!token?<div className="store-empty"><Heart size={24}/><strong>{t.openTelegram}</strong></div>:isLoading?<div className="state-card">Loading wishlist…</div>:error?<div className="state-card error" role="alert">{error.message}</div>:!data?.length?<div className="store-empty"><Heart size={24}/><strong>{t.emptyWishlist}</strong><Link className="gold-button" to="/shop">{t.browse}</Link></div>:<div className="product-grid wishlist-grid">{data.map(product=><article className="wishlist-item" key={product._id}><ProductCard product={product} language={language}/><button className="wishlist-remove" onClick={()=>remove.mutate(product._id)} disabled={remove.isPending} aria-label={`Remove ${getLocalizedProductField(product,"name",language)} from wishlist`}><X size={15}/></button></article>)}</div>}{remove.error&&<div className="state-card error" role="alert">{remove.error.message}</div>}</main>;
+}
+function ProfilePage({t,language,setLanguage,token}) {
+  const {data:admin,isLoading,error}=useQuery({queryKey:["store-admin","me"],enabled:Boolean(token),queryFn:()=>api("/api/admin/me",{},token),retry:false});
+  return <main><HeaderBar title={t.profile}/><section className="form-card"><label>Language</label><div className="variant-list"><button className={language==="en"?"selected":""} onClick={()=>setLanguage("en")}>English</button><button className={language==="km"?"selected":""} onClick={()=>setLanguage("km")}>ភាសាខ្មែរ</button></div>{admin?<Link className="admin-entry-link" to="/admin">Open store admin dashboard</Link>:!token?<p className="profile-note">{t.adminOnly}</p>:isLoading?<p className="profile-note">Checking admin access…</p>:error&&<p className="profile-note">{t.adminOnly}</p>}</section></main>;
+}
 export default function App() {
-  const [apiKey, setApiKey] = useState("");
-  const [connected, setConnected] = useState(false);
-  const [streamStatus, setStreamStatus] = useState("disconnected");
-  const [period, setPeriod] = useState("all");
-  const [currency, setCurrency] = useState("USD");
-  const [language, setLanguage] = useState("en");
-  const [dark, setDark] = useState(false);
-  const [report, setReport] = useState(null);
-  const [balances, setBalances] = useState({});
-  const [transactions, setTransactions] = useState([]);
-  const [transactionPageInfo, setTransactionPageInfo] = useState({
-    page: 1,
-    limit: 25,
-    total: 0,
-    total_pages: 0,
-  });
-  const [page, setPage] = useState(1);
-  const [sortBy, setSortBy] = useState("occurred_at");
-  const [sortOrder, setSortOrder] = useState("desc");
-  const [cashflow, setCashflow] = useState([]);
-  const [search, setSearch] = useState("");
-  const [categoryFilter, setCategoryFilter] = useState("");
-  const [directionFilter, setDirectionFilter] = useState("");
-  const [dateFrom, setDateFrom] = useState("");
-  const [dateTo, setDateTo] = useState("");
-  const [error, setError] = useState("");
-  const [success, setSuccess] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [preview, setPreview] = useState(null);
-  const [editedRows, setEditedRows] = useState([]);
-  const [accountId, setAccountId] = useState("");
-  const confirmInFlight = useRef(false);
-  const loadDashboardRef = useRef(null);
-  const seenStreamEvents = useRef({ ids: new Set(), order: [] });
-  const t = TEXT[language];
-
-  const request = useCallback(
-    async (path, options = {}) => {
-      const headers = new Headers(options.headers || {});
-      if (apiKey) headers.set("X-API-Key", apiKey);
-      if (options.body && !(options.body instanceof FormData)) {
-        headers.set("Content-Type", "application/json");
-      }
-      const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
-      if (!response.ok) {
-        const detail = await response.json().catch(() => ({}));
-        throw new Error(formatApiError(detail.detail, response.status, t.failed));
-      }
-      return response.json();
-    },
-    [apiKey, t.failed],
-  );
-
-  const loadDashboard = useCallback(async () => {
-    setBusy(true);
-    setError("");
-    try {
-      const summaryQuery = new URLSearchParams({ period, currency });
-      const transactionQuery = new URLSearchParams({
-        page: String(page),
-        limit: "25",
-        currency,
-        sort_by: sortBy,
-        sort_order: sortOrder,
-      });
-      const cashflowQuery = new URLSearchParams({ period, currency });
-      if (search.trim()) transactionQuery.set("search", search.trim());
-      if (categoryFilter) transactionQuery.set("category", categoryFilter);
-      if (directionFilter) transactionQuery.set("direction", directionFilter);
-      if (dateFrom) {
-        summaryQuery.set("start_date", dateFrom);
-        transactionQuery.set("start_date", dateFrom);
-        cashflowQuery.set("start_date", dateFrom);
-      }
-      if (dateTo) {
-        summaryQuery.set("end_date", dateTo);
-        transactionQuery.set("end_date", dateTo);
-        cashflowQuery.set("end_date", dateTo);
-      }
-      const [nextReport, nextTransactions, nextBalances, nextCashflow] =
-        await Promise.all([
-          request(`/api/v1/dashboard/summary?${summaryQuery}`),
-          request(`/api/v1/transactions?${transactionQuery}`),
-          request(`/api/v1/balance?currency=${currency}`),
-          request(`/api/v1/dashboard/cashflow?${cashflowQuery}`),
-        ]);
-      setReport(nextReport);
-      setTransactions(nextTransactions.items || []);
-      setTransactionPageInfo(nextTransactions);
-      setBalances(nextBalances.balances || nextReport.verified_balances || {});
-      setCashflow(nextCashflow.series || []);
-      setConnected(true);
-    } catch (reason) {
-      setError(reason.message);
-      setConnected(false);
-    } finally {
-      setBusy(false);
-    }
-  }, [
-    categoryFilter,
-    currency,
-    dateFrom,
-    dateTo,
-    directionFilter,
-    page,
-    period,
-    request,
-    search,
-    sortBy,
-    sortOrder,
-  ]);
-  loadDashboardRef.current = loadDashboard;
-
-  useEffect(() => {
-    if (connected) loadDashboard();
-  }, [connected, loadDashboard]);
-
-  useEffect(() => {
-    if (!connected || !apiKey) {
-      setStreamStatus("disconnected");
-      return undefined;
-    }
-    let stopped = false;
-    let controller;
-    let retryDelay = 1000;
-
-    async function connectToEvents() {
-      while (!stopped) {
-        controller = new AbortController();
-        try {
-          setStreamStatus("connecting");
-          const response = await fetch(`${API_BASE}/api/v1/dashboard/events`, {
-            headers: {
-              Accept: "text/event-stream",
-              "X-API-Key": apiKey,
-            },
-            signal: controller.signal,
-          });
-          if (!response.ok || !response.body) {
-            throw new Error(`Live updates unavailable (${response.status})`);
-          }
-          setStreamStatus("live");
-          retryDelay = 1000;
-          await loadDashboardRef.current?.();
-
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = "";
-          while (!stopped) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            const parsed = consumeSseChunk(buffer, decoder.decode(value, { stream: true }));
-            buffer = parsed.buffer;
-            for (const event of parsed.messages) {
-              if (
-                event.event === "transaction"
-                && rememberEvent(seenStreamEvents.current, event.id)
-              ) {
-                await loadDashboardRef.current?.();
-              }
-            }
-          }
-        } catch (reason) {
-          if (stopped || reason.name === "AbortError") break;
-        }
-        if (stopped) break;
-        setStreamStatus("reconnecting");
-        await new Promise((resolve) => setTimeout(resolve, retryDelay));
-        retryDelay = Math.min(retryDelay * 2, 30000);
-      }
-    }
-
-    connectToEvents();
-    return () => {
-      stopped = true;
-      controller?.abort();
-    };
-  }, [apiKey, connected]);
-
-  const values = report?.currencies?.[currency];
-  const chartData = useMemo(
-    () =>
-      cashflow
-        .filter((entry) => entry.currency === currency)
-        .map((entry) => ({
-          label: entry.period,
-          Income: Number(entry.income),
-          Expenses: Number(entry.expense),
-          Net: Number(entry.net),
-          transaction_count: entry.transaction_count,
-        })),
-    [cashflow, currency],
-  );
-  const categoryData = useMemo(
-    () =>
-      Object.entries(values?.spending_categories || {}).map(([name, amount]) => ({
-        name,
-        value: Number(amount),
-      })),
-    [values],
-  );
-  const visibleTransactions = transactions;
-
-  async function connect(event) {
-    event.preventDefault();
-    if (!apiKey.trim()) {
-      setError("Enter the API key configured in the backend .env file.");
-      return;
-    }
-    setConnected(true);
-  }
-
-  async function uploadStatement(event) {
-    const file = event.target.files?.[0];
-    if (!file) return;
-    setBusy(true);
-    setError("");
-    setSuccess("");
-    try {
-      const data = await request("/api/v1/statements/upload", {
-        method: "POST",
-        body: (() => {
-          const form = new FormData();
-          form.append("file", file);
-          return form;
-        })(),
-      });
-      if (data.status === "duplicate_upload") {
-        setError(`This PDF was already reviewed as import ${data.statement_id}.`);
-        return;
-      }
-      setPreview(data);
-      setEditedRows(data.transactions || []);
-      setAccountId(data.account_id || "");
-    } catch (reason) {
-      setError(reason.message);
-    } finally {
-      setBusy(false);
-      event.target.value = "";
-    }
-  }
-
-  function editRow(index, key, value) {
-    setEditedRows((rows) =>
-      rows.map((row, rowIndex) =>
-        rowIndex === index ? { ...row, [key]: value } : row,
-      ),
-    );
-  }
-
-  async function saveCategory(transactionId, category) {
-    if (!category.trim()) return;
-    try {
-      await request(`/api/v1/transactions/${encodeURIComponent(transactionId)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ category }),
-      });
-    } catch (reason) {
-      setError(reason.message);
-      await loadDashboard();
-    }
-  }
-
-  async function confirmImport() {
-    if (!preview || !editedRows.length || confirmInFlight.current) return;
-    confirmInFlight.current = true;
-    setBusy(true);
-    setError("");
-    setSuccess("");
-    try {
-      const result = await request(`/api/v1/statements/${preview.statement_id}/confirm`, {
-        method: "POST",
-        body: JSON.stringify(createConfirmationPayload(editedRows, accountId)),
-      });
-      setPreview(null);
-      setEditedRows([]);
-      const confirmationMessage = result.status === "already_confirmed"
-        ? `This statement was already confirmed (${result.imported_count} transaction(s)).`
-        : `Statement confirmed: ${result.imported_count} imported; ${result.duplicate_count} duplicate(s) skipped.`;
-      setSuccess(
-        result.balance_verification_status === "verified"
-          ? `${confirmationMessage} Closing balance verified for ${accountId.trim()}.`
-          : accountId.trim()
-            ? `${confirmationMessage} Balance was not marked verified (${result.balance_verification_status}).`
-            : confirmationMessage,
-      );
-      await loadDashboard();
-    } catch (reason) {
-      setError(reason.message);
-    } finally {
-      confirmInFlight.current = false;
-      setBusy(false);
-    }
-  }
-
-  async function exportCSV() {
-    setBusy(true);
-    setError("");
-    setSuccess("");
-    try {
-      const query = new URLSearchParams({
-        limit: "200",
-        currency,
-        sort_by: sortBy,
-        sort_order: sortOrder,
-      });
-      if (search.trim()) query.set("search", search.trim());
-      if (categoryFilter) query.set("category", categoryFilter);
-      if (directionFilter) query.set("direction", directionFilter);
-      if (dateFrom) query.set("start_date", dateFrom);
-      if (dateTo) query.set("end_date", dateTo);
-      let firstPage = await request(`/api/v1/transactions?page=1&${query}`);
-      const rowsToExport = [...firstPage.items];
-      for (let exportPage = 2; exportPage <= firstPage.total_pages; exportPage += 1) {
-        const pageQuery = new URLSearchParams(query);
-        pageQuery.set("page", String(exportPage));
-        const nextPage = await request(`/api/v1/transactions?${pageQuery}`);
-        rowsToExport.push(...nextPage.items);
-      }
-      const rows = [transactionExportHeaders, ...rowsToExport.map(transactionExportRow)];
-    const csv = rows
-      .map((row) =>
-        row
-          .map((field) => {
-            const value = String(field ?? "");
-            const safeValue = /^[\t\r ]*[=+\-@]/.test(value) ? `'${value}` : value;
-            return `"${safeValue.replaceAll('"', '""')}"`;
-          })
-          .join(","),
-      )
-      .join("\r\n");
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-    link.download = "aba-transactions.csv";
-    link.click();
-      URL.revokeObjectURL(link.href);
-      setSuccess(`Exported ${rowsToExport.length} matching transaction(s).`);
-    } catch (reason) {
-      setError(reason.message);
-    } finally {
-      setBusy(false);
-    }
-    setTimeout(() => URL.revokeObjectURL(link.href), 0);
-  }
-
-  if (!connected) {
-    return (
-      <main className="login-shell">
-        <form className="login-card" onSubmit={connect}>
-          <div className="brand-mark">₭</div>
-          <p className="eyebrow">PERSONAL FINANCE</p>
-          <h1>ABA Smart Money</h1>
-          <p className="muted">
-            Connect to your local tracker. The API key remains in memory and is not saved by this page.
-          </p>
-          <label htmlFor="api-key">{t.apiKey}</label>
-          <input
-            id="api-key"
-            autoComplete="off"
-            type="password"
-            value={apiKey}
-            onChange={(event) => setApiKey(event.target.value)}
-            placeholder="Paste your local API key"
-          />
-          {error && <p className="error">{error}</p>}
-          <button className="primary full" type="submit">{t.connect}</button>
-        </form>
-      </main>
-    );
-  }
-
-  return (
-    <main className={dark ? "app-shell dark" : "app-shell"}>
-      <header className="topbar">
-        <div className="brand">
-          <div className="brand-mark small">₭</div>
-          <div>
-            <strong>ABA Smart Money</strong>
-            <span>PRIVATE TRACKER</span>
-          </div>
-        </div>
-        <div className="toolbar">
-          <span className={`stream-status ${streamStatus}`} role="status">
-            {streamStatus === "live" ? "Live updates" : streamStatus}
-          </span>
-          <select aria-label="Currency" value={currency} onChange={(event) => { setCurrency(event.target.value); setPage(1); }}>
-            <option>USD</option><option>KHR</option>
-          </select>
-          <select aria-label={t.period} value={period} onChange={(event) => { setPeriod(event.target.value); setPage(1); }}>
-            <option value="all">{t.allTime}</option>
-            <option value="today">Today</option><option value="week">Week</option>
-            <option value="month">Month</option><option value="year">Year</option>
-          </select>
-          <button className="icon-button" onClick={() => setLanguage(language === "en" ? "km" : "en")}>
-            {language === "en" ? t.khmer : t.english}
-          </button>
-          <button className="icon-button" aria-label="Toggle theme" onClick={() => setDark(!dark)}>
-            {dark ? "☀" : "☾"}
-          </button>
-          <button className="icon-button" onClick={() => { setConnected(false); setApiKey(""); }}>
-            Disconnect
-          </button>
-        </div>
-      </header>
-
-      <section className="page-heading">
-        <div>
-          <p className="eyebrow">FINANCIAL SUMMARY</p>
-          <h1>{t.title}</h1>
-          <p className="muted">{t.subtitle}</p>
-        </div>
-        <button className="secondary" onClick={loadDashboard} disabled={busy}>
-          {busy ? "Refreshing…" : "Refresh"}
-        </button>
-      </section>
-
-      {error && <div className="notice error">{error}</div>}
-      {success && <div className="notice success" role="status">{success}</div>}
-
-      <section className="metric-grid">
-        <Metric
-          loading={busy && !report}
-          title={t.balance}
-          value={
-            balances[currency]?.verified && typeof balances[currency]?.amount === "string"
-              ? money(balances[currency].amount, currency)
-              : t.noBalance
-          }
-          icon="◈"
-        />
-        <Metric loading={busy && !report} title={t.income} value={values ? money(values.income, currency) : "—"} icon="↗" tone="green" />
-        <Metric loading={busy && !report} title={t.expenses} value={values ? money(values.expense, currency) : "—"} icon="↘" tone="red" />
-        <Metric loading={busy && !report} title={t.cashflow} value={values ? money(values.net, currency) : "—"} icon="⇄" />
-        <Metric loading={busy && !report} title={t.transactions} value={values?.transaction_count ?? 0} icon="▤" />
-        <Metric loading={busy && !report} title={t.incomeTransactions} value={values?.income_count ?? 0} icon="↗" tone="green" />
-        <Metric loading={busy && !report} title={t.expenseTransactions} value={values?.expense_count ?? 0} icon="↘" tone="red" />
-      </section>
-
-      <section className="content-grid">
-        <article className="panel chart-panel">
-          <div className="panel-heading">
-          <div><h2>{t.incomeExpenses}</h2><p className="muted">{currency} · {period === "all" ? t.allTime : period}</p></div>
-          </div>
-          {chartData.length ? <div className="chart">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={chartData}>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--line)" />
-                <XAxis dataKey="label" tick={{ fill: "var(--muted)", fontSize: 12 }} />
-                <YAxis tick={{ fill: "var(--muted)", fontSize: 12 }} />
-                <Tooltip formatter={(value) => money(value, currency)} />
-                <Bar dataKey="Income" fill="#16A34A" radius={[5, 5, 0, 0]} />
-                <Bar dataKey="Expenses" fill="#EF4444" radius={[5, 5, 0, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div> : <div className="empty-chart">No eligible transactions in this period</div>}
-        </article>
-        <article className="panel chart-panel">
-          <div className="panel-heading"><div><h2>{t.categories}</h2><p className="muted">{currency} · {period}</p></div></div>
-          {categoryData.length ? (
-            <div className="pie-layout">
-              <ResponsiveContainer width="100%" height={230}>
-                <PieChart>
-                  <Pie data={categoryData} dataKey="value" nameKey="name" innerRadius={55} outerRadius={88} paddingAngle={3}>
-                    {categoryData.map((entry, index) => <Cell key={entry.name} fill={COLORS[index % COLORS.length]} />)}
-                  </Pie>
-                  <Tooltip formatter={(value) => money(value, currency)} />
-                </PieChart>
-              </ResponsiveContainer>
-              <div className="legend">
-                {categoryData.map((item, index) => (
-                  <div key={item.name}><i style={{ background: COLORS[index % COLORS.length] }} />{item.name}<b>{money(item.value, currency)}</b></div>
-                ))}
-              </div>
-            </div>
-          ) : <div className="empty-chart">No expenses in this period</div>}
-        </article>
-      </section>
-
-      <section className="panel trend-panel">
-        <div className="panel-heading"><div><h2>Financial trends</h2><p className="muted">{currency} · {period === "all" ? t.allTime : period}</p></div></div>
-        {chartData.length ? (
-          <div className="chart">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={chartData}>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--line)" />
-                <XAxis dataKey="label" tick={{ fill: "var(--muted)", fontSize: 12 }} />
-                <YAxis yAxisId="money" tick={{ fill: "var(--muted)", fontSize: 12 }} />
-                <YAxis yAxisId="volume" orientation="right" allowDecimals={false} tick={{ fill: "var(--muted)", fontSize: 12 }} />
-                <Tooltip formatter={(value, name) => name === "Transactions" ? value : money(value, currency)} />
-                <Line yAxisId="money" type="monotone" dataKey="Income" stroke="#16A34A" dot={false} />
-                <Line yAxisId="money" type="monotone" dataKey="Expenses" stroke="#EF4444" dot={false} />
-                <Line yAxisId="money" type="monotone" dataKey="Net" stroke="#2563eb" dot={false} />
-                <Line yAxisId="volume" type="monotone" dataKey="transaction_count" name="Transactions" stroke="#8b5cf6" dot={false} />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        ) : <div className="empty-chart">No eligible transactions in this period</div>}
-      </section>
-
-      <section className="panel transactions-panel">
-        <div className="panel-heading wrap">
-          <div><h2>{t.recent}</h2><p className="muted">Search, filter, sort and export authorized records</p></div>
-          <div className="table-actions">
-            <input aria-label={t.search} placeholder="Search description or reference" value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
-            <select aria-label="Direction" value={directionFilter} onChange={(event) => { setDirectionFilter(event.target.value); setPage(1); }}>
-              <option value="">All directions</option><option value="income">Income</option><option value="expense">Expense</option>
-            </select>
-            <select aria-label="Category" value={categoryFilter} onChange={(event) => { setCategoryFilter(event.target.value); setPage(1); }}>
-              <option value="">All categories</option>
-              {SPENDING_CATEGORY_OPTIONS.map((item) => <option key={item}>{item}</option>)}
-              {[...new Set(transactions.map((item) => item.category).filter((item) => item && !SPENDING_CATEGORY_OPTIONS.includes(item)))].map((item) => <option key={item}>{item}</option>)}
-            </select>
-            <input aria-label="Date from" type="date" value={dateFrom} onChange={(event) => { setDateFrom(event.target.value); setPage(1); }} />
-            <input aria-label="Date to" type="date" value={dateTo} onChange={(event) => { setDateTo(event.target.value); setPage(1); }} />
-            <select aria-label="Sort field" value={sortBy} onChange={(event) => { setSortBy(event.target.value); setPage(1); }}>
-              <option value="occurred_at">Date</option><option value="amount">Amount</option>
-            </select>
-            <select aria-label="Sort order" value={sortOrder} onChange={(event) => { setSortOrder(event.target.value); setPage(1); }}>
-              <option value="desc">Descending</option><option value="asc">Ascending</option>
-            </select>
-            <button className="secondary" onClick={exportCSV} disabled={busy || !transactions.length}>Export CSV</button>
-          </div>
-        </div>
-        <div className="table-scroll">
-          <table>
-            <thead><tr><th>Date</th><th>Description</th><th>Direction</th><th>Category</th><th>Reference</th><th>Currency</th><th>Amount</th></tr></thead>
-            <tbody>
-              {visibleTransactions.length ? visibleTransactions.map((transaction) => (
-                <tr key={transaction.transaction_id}>
-                  <td>{new Date(transaction.occurred_at).toLocaleDateString(undefined, { timeZone: "Asia/Phnom_Penh" })}</td>
-                  <td><strong>{transaction.description}</strong><small>{(transaction.verification_status || "unverified").replaceAll("_", " ")}</small></td>
-                  <td className={transaction.direction === "income" ? "positive" : "negative"}>{transaction.direction}</td>
-                  <td>
-                    <input
-                      className="category-edit"
-                      aria-label="Correct category"
-                      value={transaction.category || ""}
-                      onChange={(event) =>
-                        setTransactions((rows) =>
-                          rows.map((row) =>
-                            row.transaction_id === transaction.transaction_id
-                              ? { ...row, category: event.target.value }
-                              : row,
-                          ),
-                        )
-                      }
-                      onBlur={(event) => saveCategory(transaction.transaction_id, event.target.value)}
-                    />
-                  </td>
-                  <td className="reference">{transaction.reference_number || transaction.transaction_id}</td>
-                  <td>{transaction.currency}</td>
-                  <td className={transaction.direction === "income" ? "amount positive" : "amount negative"}>
-                    {transaction.direction === "income" ? "+" : "-"}{money(transaction.amount, transaction.currency)}
-                  </td>
-                </tr>
-              )) : <tr><td colSpan="7" className="empty-row">{busy ? "Loading transactions…" : t.noTransactions}</td></tr>}
-            </tbody>
-          </table>
-        </div>
-        <div className="table-pagination">
-          <span>{transactionPageInfo.total} transaction(s) · Page {page} of {Math.max(transactionPageInfo.total_pages, 1)}</span>
-          <div>
-            <button className="secondary" onClick={() => setPage((current) => Math.max(current - 1, 1))} disabled={busy || page <= 1}>Previous</button>
-            <button className="secondary" onClick={() => setPage((current) => Math.min(current + 1, transactionPageInfo.total_pages))} disabled={busy || page >= transactionPageInfo.total_pages}>Next</button>
-          </div>
-        </div>
-      </section>
-
-      <section className="panel import-panel">
-        <div className="panel-heading wrap">
-          <div><h2>{t.import}</h2><p className="muted">{t.review}</p></div>
-          <label className="primary upload-button">
-            {t.upload}
-            <input type="file" accept="application/pdf,.pdf" onChange={uploadStatement} disabled={busy} />
-          </label>
-        </div>
-        {preview && (
-          <div className="preview">
-            <div className="notice">
-              <strong>Preview only · {preview.transactions.length} candidate row(s)</strong>
-              <p>{preview.warnings.join(" ") || "Check every row, then confirm to save."}</p>
-              {preview.reconciliation?.status && <small>Balance reconciliation: {preview.reconciliation.status}</small>}
-            </div>
-            <label className="account-label">
-              Account label for verified balance (optional)
-              <input
-                aria-label="Account label for verified balance"
-                maxLength={120}
-                value={accountId}
-                onChange={(event) => setAccountId(event.target.value)}
-                placeholder="e.g. ABA checking"
-              />
-              <small>Only a reconciled statement can update this account’s verified balance. Do not enter credentials.</small>
-            </label>
-            <div className="table-scroll">
-              <table>
-                <thead><tr><th>Date</th><th>Description</th><th>Direction</th><th>Amount</th><th>Category override</th><th>Review status</th></tr></thead>
-                <tbody>
-                  {editedRows.map((row, index) => (
-                    <tr key={row.transaction_id}>
-                      <td>{new Date(row.occurred_at).toLocaleString(undefined, { timeZone: "Asia/Phnom_Penh" })}</td>
-                      <td><input value={row.description} onChange={(event) => editRow(index, "description", event.target.value)} /></td>
-                      <td>{row.direction}</td>
-                      <td>{money(row.amount, row.currency)}</td>
-                      <td><input placeholder="Auto-classify" value={row.category || ""} onChange={(event) => editRow(index, "category", event.target.value)} /></td>
-                      <td>{row.needs_manual_review ? "OCR review required" : "Unverified · review"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <div className="preview-actions">
-              <button className="secondary" onClick={() => { setPreview(null); setEditedRows([]); }}>Discard preview</button>
-              <button className="primary" onClick={confirmImport} disabled={busy || !editedRows.length}>
-                {busy ? "Confirming…" : t.confirm}
-              </button>
-            </div>
-          </div>
-        )}
-      </section>
-
-      <footer>Private local tracker · USD and KHR are never combined · No ABA account connection</footer>
-    </main>
-  );
-}
-
-const transactionExportHeaders = [
-  "Date",
-  "Direction",
-  "Amount",
-  "Currency",
-  "Description",
-  "Category",
-  "Reference",
-];
-
-function transactionExportRow(transaction) {
-  return [
-    transaction.occurred_at,
-    transaction.direction,
-    transaction.amount,
-    transaction.currency,
-    transaction.description,
-    transaction.category,
-    transaction.reference_number || transaction.transaction_id,
-  ];
-}
-
-function Metric({ title, value, icon, tone = "", loading = false }) {
-  return (
-    <article className="metric-card">
-      <div className="metric-top"><span>{title}</span><i className={tone}>{icon}</i></div>
-      <strong>{loading ? <span className="skeleton" aria-label="Loading" /> : value}</strong>
-    </article>
-  );
+  const [language,setLanguage]=useState(()=>localStorage.getItem("store-language")||(WebApp.initDataUnsafe?.user?.language_code==="km"?"km":"en"));
+  const [token,setToken]=useState(""); const [authError,setAuthError]=useState(""); const t=copy[language];
+  useEffect(()=>{localStorage.setItem("store-language",language)},[language]);
+  useEffect(()=>{
+    WebApp.ready(); WebApp.expand();
+    document.documentElement.style.setProperty("--tg-bg",WebApp.themeParams?.background_color||"#0B0B0D");
+    if(!WebApp.initData)return;
+    api("/api/v1/auth/telegram",{method:"POST",body:JSON.stringify({init_data:WebApp.initData})}).then(data=>setToken(data.access_token)).catch(reason=>setAuthError(reason.message));
+  },[]);
+  const body=useMemo(()=> <Routes><Route path="/admin/*" element={<AdminDashboard token={token} onLogout={() => setToken("")}/>}/><Route path="/" element={<><HomePage t={t} language={language}/><BottomNav t={t}/></>}/><Route path="/shop" element={<><ShopPage t={t} language={language}/><BottomNav t={t}/></>}/><Route path="/product/:id" element={<><ProductPage language={language} token={token} t={t}/><BottomNav t={t}/></>}/><Route path="/cart" element={<><CartPage t={t} token={token}/><BottomNav t={t}/></>}/><Route path="/checkout" element={<><CheckoutPage t={t} token={token}/><BottomNav t={t}/></>}/><Route path="/orders" element={<><OrdersPage t={t} token={token}/><BottomNav t={t}/></>}/><Route path="/wishlist" element={<><WishlistPage t={t} token={token} language={language}/><BottomNav t={t}/></>}/><Route path="/profile" element={<><ProfilePage t={t} language={language} setLanguage={setLanguage} token={token}/><BottomNav t={t}/></>}/><Route path="*" element={<Navigate to="/" replace/>}/></Routes>,[t,language,token]);
+  return <>{authError&&<div className="auth-alert">{authError}</div>}{body}</>;
 }

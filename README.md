@@ -1,4 +1,50 @@
-# ABA Smart Money Tracker
+# Fashion Store — Telegram Mini App
+
+This repository now combines the existing FastAPI/MongoDB Telegram finance service with a premium dark clothing commerce backend and customer Mini App. Existing finance collections and routes remain unchanged; fashion collections use separate MongoDB collections.
+
+Project audit, route coverage, setup, and role details are documented in [PROJECT_AUDIT.md](./PROJECT_AUDIT.md), [API_COMPATIBILITY_REPORT.md](./API_COMPATIBILITY_REPORT.md), [TELEGRAM_BOT_SETUP.md](./TELEGRAM_BOT_SETUP.md), and [ADMIN_RBAC.md](./ADMIN_RBAC.md). Current implementation status and outstanding work are in [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md).
+
+## Implemented
+
+- Telegram WebApp `initData` verification and signed application sessions.
+- Fashion categories, products, variants, carts, coupons, wishlists, and server-calculated checkout.
+- Idempotent checkout and atomic reserved-stock updates.
+- Order lifecycle states and customer/user isolation.
+- COD payment records and manual ABA/PayWay provider fallback.
+- Modular FastAPI commerce routes under `/api/v1`.
+- React + Vite JavaScript storefront (the existing project has no TypeScript configuration) with dark luxury styling, Khmer/English switching, Telegram safe-area hooks, and bottom navigation.
+- A responsive role-aware React admin dashboard at `/admin`, backed by the existing Telegram bearer session and backend permission checks; includes catalog search/filter/sort, product editing, inventory metrics/history, order search/details/printing, customer spend/history, and report export.
+- Admin catalog, category, inventory, order, payment, customer, coupon, shipping, report, staff, and settings APIs.
+- Telegram admin order callbacks, product/inventory/customer views, and paid-sales summary.
+
+Commerce APIs and Telegram workflows are a partial implementation, not a claim that every route or payment integration in the master prompt is production-ready. See the compatibility report for unsupported endpoints and the payment setup guide for required merchant-side work.
+
+## Commerce API
+
+- `POST /api/v1/auth/telegram`
+- `GET /api/v1/categories`
+- `GET /api/v1/products`
+- `GET /api/v1/products/{product_id}`
+- `GET /api/v1/cart`
+- `PUT /api/v1/cart/items`
+- `DELETE /api/v1/cart/items/{variant_id}`
+- `POST /api/v1/checkout`
+- `GET /api/v1/orders`
+- `POST /api/v1/orders/{order_id}/cancel`
+- `GET|POST|DELETE /api/v1/wishlist`
+- `GET /api/v1/admin/orders`
+- `GET /api/v1/admin/orders/{order_id}`
+- `PATCH /api/v1/admin/orders/{order_id}/status`
+- `POST /api/v1/inventory/variants/{variant_id}/adjust`
+- `GET /api/v1/admin/reports/overview`
+
+Cart and customer endpoints require `Authorization: Bearer <session>`. Checkout requires `Idempotency-Key`.
+
+### Store admin dashboard
+
+Open `/admin` in the React app or use the **Open store admin dashboard** entry on the profile screen. The dashboard authenticates with the same Telegram Mini App bearer session and calls `/api/admin/me` before rendering protected data. The API remains authoritative for all permissions; a customer session cannot gain admin access by changing the UI.
+
+The dashboard uses `/api/admin/*` for catalog, category, collection, inventory, payment, customer history, report, coupon, shipping zone/method, staff, settings, and audit-log operations. Order listing, details, and status changes use the compatible `/api/v1/admin/orders` routes. Refund records are explicitly for external/manual refunds already processed; they do not call ABA or move funds. Products and categories are loaded from Mongo-backed APIs; an empty product list remains empty and offers a create action. Product/category images currently use public URLs because no upload endpoint exists. See [API_COMPATIBILITY_REPORT.md](./API_COMPATIBILITY_REPORT.md) for route names, schema differences, and remaining gaps.
 
 A personal finance tracker for recording transaction data that you are authorized to provide, summarizing it, and sending Telegram alerts.
 
@@ -17,42 +63,73 @@ Transaction creation is protected by `X-API-Key`. Keep `.env` private. Telegram 
 
 ## Windows PowerShell setup
 
-Run these commands from the project directory:
+### Quick start
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-Copy-Item .env.example .env
+# Run from the repository folder. Creates .env only if it does not exist.
+.\run-local.ps1
 ```
 
-Edit `.env`:
+First make sure MongoDB is running. On the first run, `run-local.ps1` creates `.env` if needed, creates `.venv`, installs backend packages if missing, and starts the API with Telegram polling. It never replaces an existing `.env`.
+
+Open `http://127.0.0.1:8081/docs` to check the API. Press **Ctrl+C** to stop it.
+
+To run the storefront, open a **second** PowerShell window:
+
+```powershell
+Set-Location .\frontend
+npm install # first run only
+npm run dev
+```
+
+Then open `http://127.0.0.1:5173`. Telegram-only features require opening the app through your configured Telegram Mini App.
+
+### Optional configuration
+
+Edit `.env` without pasting its contents into chat, tickets, or logs:
 
 - `MONGODB_URI`: MongoDB connection string.
-- `TRANSACTION_API_KEY`: replace the placeholder with a long random secret.
+- `MONGODB_DATABASE`: existing database name; startup does not drop collections.
+- `TRANSACTION_API_KEY` and `SESSION_SECRET`: use different random secrets, at least 32 characters for production.
 - `API_BASE_URL`: local FastAPI URL; use `http://127.0.0.1:8081`.
-- `TELEGRAM_BOT_TOKEN`: token from BotFather.
-- `TELEGRAM_WEBHOOK_URL`: public HTTPS URL ending in `/telegram/webhook`.
-- `TELEGRAM_WEBHOOK_SECRET`: random 1-256 character value using only letters, numbers, `_`, or `-`.
+- `TELEGRAM_BOT_TOKEN`: token from BotFather. Leave blank to run the API without the bot.
+- `TELEGRAM_WEBHOOK_ENABLED`: `false` for local polling; `true` for a deployed HTTPS webhook.
+- `TELEGRAM_WEBHOOK_URL`: production HTTPS URL ending in `/telegram/webhook`; not required for polling.
+- `TELEGRAM_WEBHOOK_SECRET`: production webhook secret, 1-256 letters, numbers, `_`, or `-`.
+- `TELEGRAM_ADMIN_IDS`: comma-separated positive Telegram user IDs authorized as bootstrap store owners.
 - `TELEGRAM_CHAT_ID`: your numeric Telegram chat ID (get it from `/start`).
 - `TELEGRAM_ALLOWED_USER_IDS`: optional comma-separated numeric Telegram user IDs.
+- `TELEGRAM_POLL_INTERVAL_SECONDS`: polling wait interval, greater than zero.
+- `TELEGRAM_DROP_PENDING_UPDATES`: default `false`; set `true` only when intentionally discarding queued updates.
 - `TELEGRAM_WEEKLY_REPORT_HOUR` and `TELEGRAM_MONTHLY_REPORT_HOUR`: local Cambodia time, 0-23; both default to 08:00.
 - `TESSERACT_CMD` and `OCR_LANGUAGES`: optional OCR executable path and installed language packs. Scanned PDFs require the Tesseract executable and matching language data in addition to the Python package.
 - `TIMEZONE`: defaults to `Asia/Phnom_Penh`.
 
 Do not paste tokens, credentials, or `.env` contents into logs, source control, or support requests.
 
-## Start the project
+Generate secret values locally in PowerShell (copy each output directly into the matching `.env` value):
 
-Start MongoDB first. Run the combined FastAPI and Telegram webhook service:
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+## Start the project manually
+
+Start MongoDB first. For local development, set `TELEGRAM_WEBHOOK_ENABLED=false` and `TELEGRAM_BOT_TOKEN` in `.env`, then run:
 
 ```powershell
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8081 --reload
 ```
 
-The API is at `http://127.0.0.1:8081`; interactive API documentation is at `http://127.0.0.1:8081/docs`. Telegram webhook delivery requires a public HTTPS endpoint; the local service does not fall back to polling. On startup, the service initializes the Telegram application and configures the webhook through Telegram's `setWebhook` API.
+The API is at `http://127.0.0.1:8081`; interactive API documentation is at `http://127.0.0.1:8081/docs`. With polling mode, the application initializes once, removes any previously registered webhook, and starts long polling. A public HTTPS tunnel is not required. Run exactly one application worker/process for this bot token; simultaneous polling processes conflict at Telegram.
 
-In Telegram, send `/start`, put the displayed chat ID in `.env`, then restart the service. If `TELEGRAM_ALLOWED_USER_IDS` is configured, include your own numeric user ID too.
+Open the bot in Telegram and send `/start`. The bot replies with setup guidance and available commands. For the existing finance reporting commands, set `TELEGRAM_CHAT_ID`; restrict users with `TELEGRAM_ALLOWED_USER_IDS`. Store admin commands additionally require an active admin or a configured `TELEGRAM_ADMIN_IDS` entry.
+
+If you change from production webhook to local polling, polling startup calls Telegram `deleteWebhook`; it does not call `setWebhook`. Use a separate bot token for development when possible.
+
+### Polling startup says another instance owns the bot
+
+Only one polling process may use a given bot and MongoDB deployment. Press **Ctrl+C** in other terminals running `run-local.ps1` or Uvicorn, including a reloader left behind after startup failed. If the previous process crashed, allow its 90-second MongoDB lease to expire before retrying. If another machine or deployment is still polling, stop it first; do not clear a live polling lease manually. The local script enables Uvicorn reload, so stop the whole script with Ctrl+C rather than terminating only its worker process.
 
 ## Telegram commands
 
@@ -75,7 +152,7 @@ ABA description parsing extracts a counterparty, a `REF#` reference, a short kno
 
 The queue has a unique `(transaction_id, notification_type)` index, delivery status, attempt count, timestamps, and a credential-safe error type. It retries Telegram failures with exponential backoff up to `NOTIFICATION_MAX_ATTEMPTS`, then marks the job `dead_letter`. When Telegram credentials are absent, jobs remain pending rather than being discarded. Delivery is at-least-once: a process crash after Telegram accepts a message but before success is recorded can result in a duplicate message.
 
-Configure `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_URL`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_CHAT_ID`, and optionally `TELEGRAM_ALLOWED_USER_IDS`, then start the backend. The webhook secret is checked before updates enter the Telegram application queue. The user IDs restrict interactive bot commands; transaction alerts are sent only to the configured chat. A verified statement import will enqueue alerts automatically. Do not mark invented or unverified transactions reviewed just to test Telegram. For a real Telegram connectivity check, the API-key-protected `POST /api/v1/notifications/test` sends a generic system test message (not a financial transaction); inspect delivery status with `GET /api/v1/notifications/status`. Automated tests mock Telegram and never send messages to a real chat.
+For production notifications, configure `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and optionally `TELEGRAM_ALLOWED_USER_IDS`. Transaction alerts are sent only to the configured chat. A verified statement import will enqueue alerts automatically. Do not mark invented or unverified transactions reviewed just to test Telegram. For a real Telegram connectivity check, the API-key-protected `POST /api/v1/notifications/test` sends a generic system test message (not a financial transaction); inspect delivery status with `GET /api/v1/notifications/status`. Automated tests mock Telegram and never send messages to a real chat.
 
 ## Deploy one web service to Render
 
@@ -91,16 +168,19 @@ Set these environment variables in Render (use the actual `onrender.com` URL ass
 | --- | --- |
 | `MONGODB_URI` | MongoDB Atlas connection URI for the tracker database |
 | `MONGODB_DATABASE` | `aba_money_tracker` (or your chosen database name) |
+| `APP_ENVIRONMENT` | `production` |
 | `TRANSACTION_API_KEY` | A long random secret for the existing API |
+| `SESSION_SECRET` | A separate random secret, at least 32 characters |
 | `API_BASE_URL` | The service URL, for example `https://your-service.onrender.com` |
 | `TELEGRAM_BOT_TOKEN` | Token from BotFather |
+| `TELEGRAM_WEBHOOK_ENABLED` | `true` |
 | `TELEGRAM_WEBHOOK_URL` | `https://your-service.onrender.com/telegram/webhook` |
 | `TELEGRAM_WEBHOOK_SECRET` | Random 1-256 character string containing only letters, numbers, `_`, or `-` |
 | `TELEGRAM_CHAT_ID` | Numeric private chat or group ID authorized for scheduled reports |
 | `TELEGRAM_ALLOWED_USER_IDS` | Optional comma-separated numeric user IDs |
 | `TIMEZONE` | `Asia/Phnom_Penh` |
 
-Render supplies `PORT`; do not hardcode a port in the Render start command. The app registers the configured webhook at startup. `setWebhook` replaces the bot's current webhook rather than creating multiple registrations. The service validates Telegram's `X-Telegram-Bot-Api-Secret-Token` header and queues valid updates for the registered command handlers. `GET /health` checks MongoDB and returns only the service status and name.
+Render supplies `PORT`; do not hardcode a port in the Render start command. Set a strong `SESSION_SECRET` and `TRANSACTION_API_KEY`, both at least 32 characters. The app registers the configured webhook at startup only when `TELEGRAM_WEBHOOK_ENABLED=true`. It validates Telegram's `X-Telegram-Bot-Api-Secret-Token` header and deduplicates update IDs in MongoDB before queuing updates. `GET /health` checks MongoDB and returns only service status and name.
 
 After deployment, open the bot in Telegram and send `/start`. The bot replies with the chat ID; configure that value and redeploy. Send `/help`, then test `/today`, `/week`, `/month`, `/year`, `/balance`, `/history`, `/categories`, `/top_expenses`, and `/import_help`. Verify the service reports healthy at `https://your-service.onrender.com/health`. Never share or log the bot token, webhook secret, database URI, or API key.
 
@@ -127,8 +207,29 @@ In a second PowerShell terminal, check health:
 Invoke-RestMethod -Uri "http://127.0.0.1:8081/health"
 ```
 
-Telegram requires a publicly reachable HTTPS webhook URL; local HTTP is not registered as a webhook. Use the deployed Render HTTPS URL to verify live command delivery.
-For local API-only runs, leave `TELEGRAM_BOT_TOKEN` unset. If a token is configured, startup also requires a valid public HTTPS `TELEGRAM_WEBHOOK_URL` and `TELEGRAM_WEBHOOK_SECRET`.
+For local API-only runs, leave `TELEGRAM_BOT_TOKEN` unset. For local bot testing, set `TELEGRAM_WEBHOOK_ENABLED=false`; no webhook URL or webhook secret is required. For production, set it to `true` and configure the public HTTPS webhook URL and secret.
+
+### Telegram run modes
+
+Local polling:
+
+```powershell
+$env:TELEGRAM_WEBHOOK_ENABLED = "false"
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8081
+```
+
+In Telegram, send `/start` to the bot. This is a live integration test and requires a valid token, network access, and MongoDB. Automated tests do not contact Telegram.
+
+Production webhook:
+
+```text
+APP_ENVIRONMENT=production
+TELEGRAM_WEBHOOK_ENABLED=true
+TELEGRAM_WEBHOOK_URL=https://your-domain.example/telegram/webhook
+TELEGRAM_WEBHOOK_SECRET=<random letters, numbers, underscore, hyphen>
+```
+
+Set these in the hosting provider's secret environment configuration. Never run webhook and polling consumers concurrently for the same bot. If using polling in production, run one instance/worker only.
 
 PowerShell connectivity check (use the value configured as `TRANSACTION_API_KEY` without printing it):
 

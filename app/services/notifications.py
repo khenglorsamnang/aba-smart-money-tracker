@@ -14,6 +14,7 @@ from app.telegram_service import (
     send_system_alert,
     send_transaction_alert,
 )
+from app.services.store_notifications import dispatch_pending_store_notifications
 
 
 logger = logging.getLogger(__name__)
@@ -260,6 +261,7 @@ async def notification_worker_loop() -> None:
     while True:
         try:
             await dispatch_pending_notifications()
+            await dispatch_pending_store_notifications()
         except PyMongoError as exc:
             logger.error(
                 "Notification queue unavailable; retrying on next poll (%s)",

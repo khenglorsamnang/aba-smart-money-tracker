@@ -12,6 +12,34 @@ import bot
 from app.config import settings
 
 
+class FakeUpdatesCollection:
+    def __init__(self):
+        self.ids = set()
+
+    async def insert_one(self, document):
+        from pymongo.errors import DuplicateKeyError
+
+        if document["update_id"] in self.ids:
+            raise DuplicateKeyError("duplicate update id")
+        self.ids.add(document["update_id"])
+
+
+class FakeDatabase:
+    def __init__(self):
+        self.telegram_updates = FakeUpdatesCollection()
+
+
+class FakeUpdater:
+    def __init__(self, calls):
+        self.calls = calls
+
+    async def start_polling(self, **kwargs):
+        self.calls.append(("start_polling", kwargs))
+
+    async def stop(self):
+        self.calls.append("polling_stop")
+
+
 class FakeUpdateQueue:
     def __init__(self):
         self.updates = []
@@ -25,6 +53,7 @@ class FakeTelegramApplication:
         self.bot = Bot("123456:ABC-test-token")
         self.update_queue = FakeUpdateQueue()
         self.calls = []
+        self.updater = FakeUpdater(self.calls)
 
     async def initialize(self):
         self.calls.append("initialize")
@@ -44,6 +73,15 @@ def telegram_environment(monkeypatch):
     async def set_webhook(_bot, **kwargs):
         telegram_application.calls.append(("set_webhook", kwargs))
 
+    async def delete_webhook(_bot, **kwargs):
+        telegram_application.calls.append(("delete_webhook", kwargs))
+
+    async def claim_lock(_owner_id):
+        return True
+
+    async def release_lock(_owner_id):
+        return None
+
     async def no_op_indexes():
         return None
 
@@ -55,13 +93,18 @@ def telegram_environment(monkeypatch):
             return None
 
     monkeypatch.setattr(main, "ensure_indexes", no_op_indexes)
+    monkeypatch.setattr(main, "db", FakeDatabase())
     monkeypatch.setattr(main, "client", NoOpClient())
     monkeypatch.setattr(main, "notification_worker_loop", wait_for_cancellation)
     monkeypatch.setattr(
         main, "build_telegram_application", lambda: telegram_application
     )
     monkeypatch.setattr(Bot, "set_webhook", set_webhook)
+    monkeypatch.setattr(Bot, "delete_webhook", delete_webhook)
+    monkeypatch.setattr(main, "_claim_telegram_polling_lock", claim_lock)
+    monkeypatch.setattr(main, "_release_telegram_polling_lock", release_lock)
     monkeypatch.setattr(settings, "telegram_bot_token", "123456:ABC-test-token")
+    monkeypatch.setattr(settings, "telegram_webhook_enabled", True)
     monkeypatch.setattr(settings, "telegram_webhook_secret", "hook_secret-123")
     monkeypatch.setattr(
         settings,
@@ -149,6 +192,28 @@ def test_webhook_queues_valid_telegram_update(webhook_client):
     assert telegram_application.update_queue.updates[0].update_id == 1
 
 
+def test_webhook_duplicate_update_is_ignored(webhook_client):
+    client, telegram_application = webhook_client
+    headers = {"X-Telegram-Bot-Api-Secret-Token": "hook_secret-123"}
+    payload = {
+        "update_id": 45,
+        "message": {
+            "message_id": 10,
+            "date": 1700000000,
+            "chat": {"id": 123, "type": "private"},
+            "from": {"id": 123, "is_bot": False, "first_name": "Test"},
+            "text": "/help",
+        },
+    }
+
+    first = client.post("/telegram/webhook", headers=headers, json=payload)
+    second = client.post("/telegram/webhook", headers=headers, json=payload)
+
+    assert first.json() == {"status": "accepted"}
+    assert second.json() == {"status": "duplicate"}
+    assert len(telegram_application.update_queue.updates) == 1
+
+
 def test_telegram_application_starts_configures_webhook_and_shuts_down(
     telegram_environment,
 ):
@@ -168,6 +233,111 @@ def test_telegram_application_starts_configures_webhook_and_shuts_down(
         "stop",
         "shutdown",
     ]
+
+
+def test_polling_mode_never_registers_webhook(telegram_environment, monkeypatch):
+    monkeypatch.setattr(settings, "telegram_webhook_enabled", False)
+    monkeypatch.setattr(settings, "telegram_webhook_url", "")
+    monkeypatch.setattr(settings, "telegram_webhook_secret", "")
+
+    with TestClient(main.app):
+        assert main.app.state.telegram_mode == "polling"
+
+    assert ("start_polling", {
+        "poll_interval": settings.telegram_poll_interval_seconds,
+        "drop_pending_updates": settings.telegram_drop_pending_updates,
+        "error_callback": bot.telegram_polling_error,
+    }) in telegram_environment.calls
+    assert (
+        "delete_webhook",
+        {"drop_pending_updates": settings.telegram_drop_pending_updates},
+    ) in telegram_environment.calls
+    assert "polling_stop" in telegram_environment.calls
+    assert not any(
+        isinstance(call, tuple) and call[0] == "set_webhook"
+        for call in telegram_environment.calls
+    )
+
+
+def test_second_polling_instance_is_rejected_before_starting(telegram_environment, monkeypatch):
+    async def lock_is_held(_owner_id):
+        return False
+
+    monkeypatch.setattr(main, "_claim_telegram_polling_lock", lock_is_held)
+    monkeypatch.setattr(settings, "telegram_webhook_enabled", False)
+    monkeypatch.setattr(settings, "telegram_webhook_url", "")
+    monkeypatch.setattr(settings, "telegram_webhook_secret", "")
+
+    with pytest.raises(RuntimeError, match="already owns Telegram polling"):
+        with TestClient(main.app):
+            pass
+
+    assert not any(
+        isinstance(call, tuple) and call[0] == "start_polling"
+        for call in telegram_environment.calls
+    )
+    assert "initialize" not in telegram_environment.calls
+
+
+def test_invalid_webhook_configuration_fails_validation(monkeypatch):
+    monkeypatch.setattr(settings, "telegram_bot_token", "test-token")
+    monkeypatch.setattr(settings, "telegram_webhook_enabled", True)
+    monkeypatch.setattr(settings, "telegram_webhook_url", "http://example.test/webhook")
+    monkeypatch.setattr(settings, "telegram_webhook_secret", "valid-secret")
+
+    with pytest.raises(ValueError, match="absolute HTTPS URL"):
+        settings.validate_runtime()
+
+
+@pytest.mark.asyncio
+async def test_start_handler_replies_with_setup_and_commands():
+    class Message:
+        def __init__(self):
+            self.replies = []
+
+        async def reply_text(self, text):
+            self.replies.append(text)
+
+    update = type(
+        "Update",
+        (),
+        {
+            "effective_chat": type("Chat", (), {"id": 123})(),
+            "message": Message(),
+        },
+    )()
+
+    await bot.start(update, object())
+
+    assert "Fashion Store bot is ready." in update.message.replies[0]
+    assert "/orders" in update.message.replies[0]
+
+
+@pytest.mark.asyncio
+async def test_store_admin_rejects_unauthorized_user(monkeypatch):
+    async def no_admin(_telegram_id):
+        return None
+
+    monkeypatch.setattr(bot, "get_active_admin", no_admin)
+
+    class Message:
+        def __init__(self):
+            self.replies = []
+
+        async def reply_text(self, text):
+            self.replies.append(text)
+
+    update = type(
+        "Update",
+        (),
+        {
+            "effective_user": type("User", (), {"id": 777})(),
+            "message": Message(),
+        },
+    )()
+
+    assert await bot._store_admin_authorized(update) is None
+    assert "not authorized" in update.message.replies[0]
 
 
 def test_all_existing_commands_and_report_schedules_are_registered(monkeypatch):
@@ -203,6 +373,12 @@ def test_all_existing_commands_and_report_schedules_are_registered(monkeypatch):
         "categories",
         "top_expenses",
         "import_help",
+        "orders",
+        "products",
+        "stock",
+        "sales",
+        "customers",
+        "lowstock",
     }
 
     weekly = next(job for job in scheduled if job[0] == "daily")
